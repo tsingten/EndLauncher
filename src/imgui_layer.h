@@ -5,6 +5,7 @@
 
 #include <array>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -105,6 +106,15 @@ private:
 		std::vector<SwitchProfileSlot> profiles;
 	};
 
+	struct LaunchReleaseEntry
+	{
+		std::string version;
+		std::string title;
+		std::string notes;
+		std::string publishedLabel;
+		std::string releaseUrl;
+	};
+
 	bool LoadFonts();
 	bool LoadConfigState();
 	bool LoadLocalePack(const char* localeCode);
@@ -118,6 +128,8 @@ private:
 	void UpdatePageTransition(float deltaTime);
 	float GetWorkspaceTransitionOverlayAlpha() const;
 	void PollSwitchService();
+	void EnsureLaunchReleaseFeed();
+	void PollLaunchReleaseFeed();
 	bool BeginSwitchApplyOperation(bool launchAfterApply);
 	bool BeginSwitchCaptureOperation();
 	void BuildDefaultDockLayout(int pageIndex, ImGuiID dockspaceId, const ImVec2& dockspaceSize);
@@ -232,4 +244,9 @@ private:
 	int m_switchProfileDeleteIndex = -1;
 	bool m_switchProfileRenameMode = false;
 	bool m_launchWithModLoader = false;
+	std::future<std::string> m_launchReleasePayloadTask;
+	std::vector<LaunchReleaseEntry> m_launchReleaseEntries;
+	std::string m_launchReleaseError;
+	bool m_launchReleaseLoading = false;
+	bool m_launchReleaseRequested = false;
 };

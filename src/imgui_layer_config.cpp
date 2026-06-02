@@ -439,11 +439,8 @@ void ImGuiLayer::RenderVersionLegalPanel()
 				ImVec4 dotColor;
 			};
 
-			const std::array<VersionRow, 4> rows = { {
-				{ "v0.1.0", "CURRENT", "2027.05.27", kLatencyGreen },
-				{ "v4.7.20", "STABLE", "2027.05.10", kLatencyGreen },
-				{ "v4.7.19", "STABLE", "2027.05.04", kLatencyGreen },
-				{ "v4.7.18", "DEPRECATED", "2027.04.22", kMutedGray }
+			const std::array<VersionRow, 1> rows = { {
+				{ "v0.1.0", "CURRENT", "2026.05.29", kLatencyGreen }
 			} };
 
 			ImDrawList* childDrawList = ImGui::GetWindowDrawList();

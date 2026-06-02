@@ -1,11 +1,16 @@
 #include "imgui_layer_internal.h"
 
+#include <wininet.h>
+
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string_view>
 
 #include <nlohmann/json.hpp>
@@ -17,10 +22,230 @@
 using namespace imgui_layer::detail;
 using json = nlohmann::json;
 
+#pragma comment(lib, "wininet.lib")
+
 namespace
 {
 	constexpr float kPageTransitionDurationSeconds = 0.22f;
 	constexpr float kSidebarHighlightLerpSpeed = 14.0f;
+	constexpr wchar_t kGithubReleaseFeedUrl[] = L"https://api.github.com/repos/tsingten/EndLauncher/releases?per_page=3";
+	constexpr char kGithubReleasePageUrl[] = "https://github.com/tsingten/EndLauncher/releases/";
+	constexpr wchar_t kGithubUserAgent[] = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36 EndLauncher/1.0";
+	constexpr wchar_t kGithubJsonAcceptHeader[] = L"Accept: application/vnd.github+json\r\nCache-Control: no-cache\r\nPragma: no-cache\r\n";
+
+	struct InternetHandle
+	{
+		HINTERNET value = nullptr;
+
+		InternetHandle() = default;
+		explicit InternetHandle(HINTERNET handle) : value(handle) {}
+		InternetHandle(const InternetHandle&) = delete;
+		InternetHandle& operator=(const InternetHandle&) = delete;
+
+		InternetHandle(InternetHandle&& other) noexcept : value(other.value)
+		{
+			other.value = nullptr;
+		}
+
+		InternetHandle& operator=(InternetHandle&& other) noexcept
+		{
+			if (this != &other)
+			{
+				Reset();
+				value = other.value;
+				other.value = nullptr;
+			}
+			return *this;
+		}
+
+		~InternetHandle()
+		{
+			Reset();
+		}
+
+		void Reset()
+		{
+			if (value != nullptr)
+			{
+				InternetCloseHandle(value);
+				value = nullptr;
+			}
+		}
+	};
+
+	std::string WideToUtf8(std::wstring_view wideText)
+	{
+		if (wideText.empty())
+		{
+			return {};
+		}
+
+		const int utf8Length = WideCharToMultiByte(CP_UTF8, 0, wideText.data(), static_cast<int>(wideText.size()), nullptr, 0, nullptr, nullptr);
+		if (utf8Length <= 0)
+		{
+			return {};
+		}
+
+		std::string utf8(static_cast<size_t>(utf8Length), '\0');
+		WideCharToMultiByte(CP_UTF8, 0, wideText.data(), static_cast<int>(wideText.size()), utf8.data(), utf8Length, nullptr, nullptr);
+		return utf8;
+	}
+
+	std::string GetSystemErrorMessage(DWORD errorCode)
+	{
+		wchar_t* messageBuffer = nullptr;
+		const DWORD written = FormatMessageW(
+			FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+			nullptr,
+			errorCode,
+			0,
+			reinterpret_cast<LPWSTR>(&messageBuffer),
+			0,
+			nullptr);
+
+		std::wstring message = (written > 0 && messageBuffer != nullptr)
+			? std::wstring(messageBuffer, messageBuffer + written)
+			: L"Unknown WinINet error";
+
+		if (messageBuffer != nullptr)
+		{
+			LocalFree(messageBuffer);
+		}
+
+		while (!message.empty() && (message.back() == L'\r' || message.back() == L'\n' || message.back() == L' '))
+		{
+			message.pop_back();
+		}
+
+		return WideToUtf8(message);
+	}
+
+	std::string GetLastInternetError(const char* context)
+	{
+		char buffer[256] = {};
+		sprintf_s(buffer, "%s failed: %s", context, GetSystemErrorMessage(GetLastError()).c_str());
+		return buffer;
+	}
+
+	std::string ReadUrlText(const std::wstring& url, const wchar_t* headers)
+	{
+		InternetHandle internet(InternetOpenW(kGithubUserAgent, INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0));
+		if (internet.value == nullptr)
+		{
+			throw std::runtime_error(GetLastInternetError("InternetOpenW"));
+		}
+
+		DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_PRAGMA_NOCACHE;
+		if (url.rfind(L"https://", 0) == 0)
+		{
+			flags |= INTERNET_FLAG_SECURE;
+		}
+
+		const DWORD headerLength = headers == nullptr ? 0u : static_cast<DWORD>(wcslen(headers));
+		InternetHandle request(InternetOpenUrlW(internet.value, url.c_str(), headers, headerLength, flags, 0));
+		if (request.value == nullptr)
+		{
+			throw std::runtime_error(GetLastInternetError("InternetOpenUrlW"));
+		}
+
+		DWORD statusCode = 0;
+		DWORD statusCodeLength = sizeof(statusCode);
+		if (HttpQueryInfoW(request.value, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &statusCode, &statusCodeLength, nullptr) && statusCode >= 400)
+		{
+			char buffer[96] = {};
+			sprintf_s(buffer, "HTTP request failed with status %lu", statusCode);
+			throw std::runtime_error(buffer);
+		}
+
+		std::string text;
+		std::array<char, 8192> chunk{};
+		for (;;)
+		{
+			DWORD bytesRead = 0;
+			if (!InternetReadFile(request.value, chunk.data(), static_cast<DWORD>(chunk.size()), &bytesRead))
+			{
+				throw std::runtime_error(GetLastInternetError("InternetReadFile"));
+			}
+
+			if (bytesRead == 0)
+			{
+				break;
+			}
+
+			text.append(chunk.data(), bytesRead);
+		}
+
+		return text;
+	}
+
+	std::string CollapseWhitespace(std::string_view text)
+	{
+		std::string collapsed;
+		collapsed.reserve(text.size());
+		bool lastWasWhitespace = true;
+		for (char ch : text)
+		{
+			const unsigned char value = static_cast<unsigned char>(ch);
+			if (std::isspace(value) != 0)
+			{
+				if (!lastWasWhitespace)
+				{
+					collapsed.push_back(' ');
+					lastWasWhitespace = true;
+				}
+				continue;
+			}
+
+			collapsed.push_back(ch);
+			lastWasWhitespace = false;
+		}
+
+		if (!collapsed.empty() && collapsed.back() == ' ')
+		{
+			collapsed.pop_back();
+		}
+
+		return collapsed;
+	}
+
+	size_t ClampUtf8PrefixLength(std::string_view text, size_t maxBytes)
+	{
+		if (text.size() <= maxBytes)
+		{
+			return text.size();
+		}
+
+		size_t prefixLength = maxBytes;
+		while (prefixLength > 0 && (static_cast<unsigned char>(text[prefixLength]) & 0xC0u) == 0x80u)
+		{
+			--prefixLength;
+		}
+		return prefixLength;
+	}
+
+	std::string BuildReleaseExcerpt(std::string_view releaseBody, size_t maxBytes = 190)
+	{
+		const std::string collapsed = CollapseWhitespace(releaseBody);
+		if (collapsed.empty())
+		{
+			return "No release notes published yet.";
+		}
+
+		if (collapsed.size() <= maxBytes)
+		{
+			return collapsed;
+		}
+
+		const size_t safePrefixLength = ClampUtf8PrefixLength(collapsed, maxBytes > 3 ? maxBytes - 3 : maxBytes);
+		return collapsed.substr(0, safePrefixLength) + "...";
+	}
+
+	std::string BuildReleaseDateLabel(std::string_view publishedAt)
+	{
+		return publishedAt.size() >= 10
+			? std::string(publishedAt.substr(0, 10))
+			: std::string("LIVE");
+	}
 
 	float ClampUnit(float value)
 	{
@@ -313,6 +538,11 @@ bool ImGuiLayer::Initialize(HWND windowHandle, ID3D11Device* device, ID3D11Devic
 	m_switchDockBuilt = false;
 	m_configDockBuilt = false;
 	m_activePageIndex = kPageLaunch;
+	m_launchReleasePayloadTask = {};
+	m_launchReleaseEntries.clear();
+	m_launchReleaseError.clear();
+	m_launchReleaseLoading = false;
+	m_launchReleaseRequested = false;
 
 	ImGuiIO& io = ImGui::GetIO();
 	io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
@@ -869,6 +1099,8 @@ void ImGuiLayer::BeginFrame()
 		m_modsService->Poll();
 	}
 
+	EnsureLaunchReleaseFeed();
+	PollLaunchReleaseFeed();
 	PollSwitchService();
 
 	ImGui_ImplDX11_NewFrame();
@@ -932,6 +1164,87 @@ void ImGuiLayer::PollSwitchService()
 	{
 		PushSwitchLogEntry(entry);
 	}
+}
+
+void ImGuiLayer::EnsureLaunchReleaseFeed()
+{
+	if (m_launchReleaseRequested || m_launchReleaseLoading)
+	{
+		return;
+	}
+
+	m_launchReleaseRequested = true;
+	m_launchReleaseLoading = true;
+	m_launchReleaseError.clear();
+	m_launchReleasePayloadTask = std::async(std::launch::async, []()
+	{
+		return ReadUrlText(kGithubReleaseFeedUrl, kGithubJsonAcceptHeader);
+	});
+}
+
+void ImGuiLayer::PollLaunchReleaseFeed()
+{
+	if (!m_launchReleaseLoading || !m_launchReleasePayloadTask.valid())
+	{
+		return;
+	}
+
+	if (m_launchReleasePayloadTask.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+	{
+		return;
+	}
+
+	try
+	{
+		const json payload = json::parse(m_launchReleasePayloadTask.get());
+		if (!payload.is_array())
+		{
+			throw std::runtime_error("GitHub releases API returned an unexpected payload.");
+		}
+
+		std::vector<LaunchReleaseEntry> entries;
+		entries.reserve(3);
+		for (const json& releaseNode : payload)
+		{
+			if (!releaseNode.is_object() || releaseNode.value("draft", false))
+			{
+				continue;
+			}
+
+			LaunchReleaseEntry entry;
+			entry.version = releaseNode.value("tag_name", std::string());
+			entry.title = releaseNode.value("name", std::string());
+			if (entry.title.empty())
+			{
+				entry.title = entry.version.empty() ? std::string("Untitled release") : entry.version;
+			}
+
+			if (entry.version.empty())
+			{
+				entry.version = releaseNode.value("prerelease", false) ? std::string("preview") : std::string("release");
+			}
+
+			entry.notes = BuildReleaseExcerpt(releaseNode.value("body", std::string()));
+			entry.publishedLabel = BuildReleaseDateLabel(releaseNode.value("published_at", std::string()));
+			entry.releaseUrl = releaseNode.value("html_url", std::string(kGithubReleasePageUrl));
+			entries.push_back(std::move(entry));
+
+			if (entries.size() >= 3)
+			{
+				break;
+			}
+		}
+
+		m_launchReleaseEntries = std::move(entries);
+		m_launchReleaseError.clear();
+	}
+	catch (const std::exception& exception)
+	{
+		m_launchReleaseEntries.clear();
+		m_launchReleaseError = exception.what();
+	}
+
+	m_launchReleaseLoading = false;
 }
 
 bool ImGuiLayer::BeginSwitchApplyOperation(bool launchAfterApply)
@@ -1415,7 +1728,7 @@ void ImGuiLayer::RenderStartGamePanel()
 		drawList->AddText(m_fonts.revision, kRevisionFontSize, ImVec2(bodyLeft, heroMin.y + 9.0f), ToColor(WithAlpha(heroTextColor, 0.72f)), executableReady ? "// EXEC.PRIMARY" : "// CONFIG REQUIRED");
 		drawList->AddText(m_fonts.branding, 25.0f, ImVec2(bodyLeft, heroMin.y + 24.0f), ToColor(heroTextColor), GetLocalizedText("launch.start.header", "START GAME"));
 
-		const char* buildLabel = "BUILD 4.7.21";
+		const char* buildLabel = "BUILD 0.1.0";
 		const std::string readyLabel = !executableReady
 			? GetLocalizedText("launch.start.verify_target", "VERIFY TARGET")
 			: (switchBusy
@@ -1534,46 +1847,102 @@ void ImGuiLayer::RenderSilentVerdictPanel()
 		ImGui::Dummy(ImVec2(0.0f, imageHeight + 14.0f));
 
 		ImGui::PushFont(m_fonts.revision);
-		ImGui::TextColored(kMutedGray, "GITHUB RELEASES // PLACEHOLDER");
+		ImGui::TextColored(
+			m_launchReleaseLoading ? kAccentOrange : (!m_launchReleaseError.empty() ? kWarningOrange : kMutedGray),
+			"%s",
+			m_launchReleaseLoading ? "GITHUB RELEASES // SYNCING" : (!m_launchReleaseError.empty() ? "GITHUB RELEASES // DIRECT LINK READY" : "GITHUB RELEASES // LIVE"));
 		ImGui::PopFont();
 		ImGui::Dummy(ImVec2(0.0f, 8.0f));
 
-		struct ReleasePlaceholderRow
+		ImDrawList* drawList = ImGui::GetWindowDrawList();
+		auto openReleaseUrl = [&](const std::string& url)
 		{
-			const char* version;
-			const char* title;
-			const char* notes;
+			const std::wstring wideUrl = Utf8ToWide(url.empty() ? std::string_view(kGithubReleasePageUrl) : std::string_view(url));
+			if (!wideUrl.empty())
+			{
+				ShellExecuteW(nullptr, L"open", wideUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+			}
 		};
 
-		const std::array<ReleasePlaceholderRow, 3> releaseRows = {{
-			{ "v0.3.0", "Latest release title will render here", "GitHub release body placeholder. Use this block for patch notes, feature changes, migration notes, and download-specific reminders." },
-			{ "v0.2.4", "Previous release entry", "A secondary card keeps the layout ready for a scrollable or paged release list once the GitHub releases endpoint is connected." },
-			{ "v0.2.1", "Older release entry", "Keep only version and published notes here. Any current narrative copy or fake telemetry under the image has been removed on purpose." }
-		}};
-
-		ImDrawList* drawList = ImGui::GetWindowDrawList();
-		for (size_t releaseIndex = 0; releaseIndex < releaseRows.size(); ++releaseIndex)
+		auto drawReleaseCard = [&](const char* id, const LaunchReleaseEntry& release, const ImVec2& cardSize, const ImVec4& accentColor, bool emphasized)
 		{
-			const ReleasePlaceholderRow& release = releaseRows[releaseIndex];
 			const ImVec2 cardMin = ImGui::GetCursorScreenPos();
-			const float cardHeight = releaseIndex == 0 ? 96.0f : 88.0f;
-			const ImVec2 cardSize(panelWidth, cardHeight);
 			const ImVec2 cardMax(cardMin.x + cardSize.x, cardMin.y + cardSize.y);
-			ImGui::InvisibleButton((std::string("##ReleasePlaceholder") + std::to_string(releaseIndex)).c_str(), cardSize);
+			ImGui::InvisibleButton(id, cardSize);
+			const bool hovered = ImGui::IsItemHovered();
+			if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
+			{
+				openReleaseUrl(release.releaseUrl);
+			}
 
-			drawList->AddRectFilled(cardMin, cardMax, ToColor(kPanelBackground));
-			drawList->AddRect(cardMin, cardMax, ToColor(kDividerColor), 0.0f, 0, 1.0f);
-			drawList->AddRectFilled(ImVec2(cardMin.x + 12.0f, cardMin.y + 12.0f), ImVec2(cardMin.x + 82.0f, cardMin.y + 30.0f), IM_COL32(0, 0, 0, 132));
-			drawList->AddText(m_fonts.revision, kRevisionFontSize, ImVec2(cardMin.x + 20.0f, cardMin.y + 14.0f), ToColor(kBracketWhite), release.version);
-			drawList->AddText(m_fonts.telemetry, kTelemetryFontSize, ImVec2(cardMin.x + 98.0f, cardMin.y + 10.0f), ToColor(kActiveWhite), release.title);
+			const ImVec4 fillColor = hovered
+				? ImVec4(18.0f / 255.0f, 18.0f / 255.0f, 18.0f / 255.0f, 1.0f)
+				: (emphasized ? ImVec4(12.0f / 255.0f, 11.0f / 255.0f, 10.0f / 255.0f, 1.0f) : kPanelBackground);
+			const ImVec4 borderColor = hovered ? accentColor : (emphasized ? WithAlpha(accentColor, 0.72f) : kDividerColor);
+			const float versionWidth = MeasureTextWidth(m_fonts.revision, kRevisionFontSize, release.version.c_str());
+			const float badgeWidth = (std::max)(70.0f, versionWidth + 16.0f);
+			const float publishedWidth = release.publishedLabel.empty() ? 0.0f : MeasureTextWidth(m_fonts.revision, kRevisionFontSize, release.publishedLabel.c_str());
+			const float titleLeft = cardMin.x + 20.0f + badgeWidth + 16.0f;
+			const float titleRight = cardMax.x - (release.publishedLabel.empty() ? 14.0f : (publishedWidth + 22.0f));
+
+			drawList->AddRectFilled(cardMin, cardMax, ToColor(fillColor));
+			drawList->AddRect(cardMin, cardMax, ToColor(borderColor), 0.0f, 0, hovered ? 1.4f : 1.0f);
+			drawList->AddRectFilled(ImVec2(cardMin.x + 12.0f, cardMin.y + 12.0f), ImVec2(cardMin.x + 12.0f + badgeWidth, cardMin.y + 30.0f), IM_COL32(0, 0, 0, emphasized ? 160 : 132));
+			drawList->AddText(m_fonts.revision, kRevisionFontSize, ImVec2(cardMin.x + 20.0f, cardMin.y + 14.0f), ToColor(kBracketWhite), release.version.c_str());
+			if (!release.publishedLabel.empty())
+			{
+				drawList->AddText(m_fonts.revision, kRevisionFontSize, ImVec2(cardMax.x - publishedWidth - 14.0f, cardMin.y + 14.0f), ToColor(WithAlpha(kMutedGray, 0.92f)), release.publishedLabel.c_str());
+			}
+			const ImVec4 titleClipRect(titleLeft, cardMin.y + 10.0f, titleRight, cardMin.y + 28.0f);
+			drawList->AddText(m_fonts.telemetry, kTelemetryFontSize, ImVec2(titleLeft, cardMin.y + 10.0f), ToColor(kActiveWhite), release.title.c_str(), nullptr, 0.0f, &titleClipRect);
 
 			const ImVec2 noteMin(cardMin.x + 14.0f, cardMin.y + 38.0f);
-			const float wrapWidth = panelWidth - 28.0f;
+			const float wrapWidth = cardSize.x - 28.0f;
 			const ImVec4 noteClipRect(noteMin.x, noteMin.y, cardMax.x - 14.0f, cardMax.y - 10.0f);
-			drawList->AddText(m_fonts.revision, kRevisionFontSize, noteMin, ToColor(kMutedGray), release.notes, nullptr, wrapWidth, &noteClipRect);
+			drawList->AddText(m_fonts.revision, kRevisionFontSize, noteMin, ToColor(kMutedGray), release.notes.c_str(), nullptr, wrapWidth, &noteClipRect);
+
+			if (hovered)
+			{
+				DrawChevronRight(drawList, ImVec2(cardMax.x - 14.0f, cardMin.y + (cardSize.y * 0.5f)), ToColor(accentColor));
+			}
 
 			ImGui::Dummy(ImVec2(0.0f, 8.0f));
+		};
+
+		if (m_launchReleaseEntries.empty())
+		{
+			LaunchReleaseEntry placeholderEntry{};
+			placeholderEntry.version = m_launchReleaseLoading ? "SYNC" : (!m_launchReleaseError.empty() ? "OPEN" : "LIVE");
+			placeholderEntry.title = m_launchReleaseLoading
+				? std::string("Fetching latest GitHub releases")
+				: (!m_launchReleaseError.empty() ? std::string("Open the public releases page") : std::string("No public releases detected yet"));
+			placeholderEntry.notes = m_launchReleaseLoading
+				? std::string("Pulling the latest tag, title, and notes from GitHub for this launch surface.")
+				: (!m_launchReleaseError.empty()
+					? BuildReleaseExcerpt(m_launchReleaseError + std::string(" Open the releases page directly to review downloads and notes."), 170)
+					: std::string("Publish a GitHub release and it will appear here automatically on the next app start."));
+			placeholderEntry.publishedLabel = m_launchReleaseLoading ? "API" : "GITHUB";
+			placeholderEntry.releaseUrl = kGithubReleasePageUrl;
+			drawReleaseCard("##GithubReleaseFallback", placeholderEntry, ImVec2(panelWidth, 96.0f), m_launchReleaseError.empty() ? kAccentOrange : kWarningOrange, true);
 		}
+		else
+		{
+			for (size_t releaseIndex = 0; releaseIndex < m_launchReleaseEntries.size(); ++releaseIndex)
+			{
+				const float cardHeight = releaseIndex == 0 ? 104.0f : 92.0f;
+				const std::string releaseCardId = "##GithubReleaseCard" + std::to_string(releaseIndex);
+				drawReleaseCard(
+					releaseCardId.c_str(),
+					m_launchReleaseEntries[releaseIndex],
+					ImVec2(panelWidth, cardHeight),
+					releaseIndex == 0 ? kAccentOrange : kMutedGray,
+					releaseIndex == 0);
+			}
+		}
+
+		ImGui::PushFont(m_fonts.revision);
+		ImGui::TextColored(kSubLabelGray, "%s", "CLICK ANY CARD TO OPEN ON GITHUB");
+		ImGui::PopFont();
 	}
 	ImGui::End();
 	ImGui::PopStyleColor(2);
